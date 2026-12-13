@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "ws2812b.h"
 
 /* USER CODE END Includes */
 
@@ -31,6 +32,15 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* Strip setup. Until Alex confirms 2 vs 4 outputs and which net drives which
+ * connector, only LED1_DATA (PA0, TIM2_CH1) and LED2_DATA (PA1, TIM2_CH2) are used. */
+#define STRIP1_LEDS            30u
+#define STRIP2_LEDS            30u
+
+/* Bring-up defaults: dim, and capped below the 1.8 A full-white budget per strip. */
+#define BRINGUP_BRIGHTNESS     32u
+#define STRIP_CURRENT_LIMIT_MA 1800u
+#define BRINGUP_STEP_MS        1000u
 
 /* USER CODE END PD */
 
@@ -50,6 +60,12 @@ DMA_HandleTypeDef hdma_tim2_ch3;
 DMA_HandleTypeDef hdma_tim2_ch4;
 
 /* USER CODE BEGIN PV */
+static ws2812b_rgb_t strip1_pixels[STRIP1_LEDS];
+static ws2812b_rgb_t strip2_pixels[STRIP2_LEDS];
+static uint32_t strip1_dma[WS2812B_DMA_LEN(STRIP1_LEDS)];
+static uint32_t strip2_dma[WS2812B_DMA_LEN(STRIP2_LEDS)];
+static ws2812b_strip_t strip1;
+static ws2812b_strip_t strip2;
 
 /* USER CODE END PV */
 
@@ -60,6 +76,7 @@ static void MX_DMA_Init(void);
 static void MX_FDCAN1_Init(void);
 static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
+static void bringup_pattern(ws2812b_strip_t *strip, uint32_t step);
 
 /* USER CODE END PFP */
 
@@ -101,6 +118,18 @@ int main(void)
   MX_FDCAN1_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  if ((ws2812b_init(&strip1, &htim2, TIM_CHANNEL_1, strip1_pixels, strip1_dma, STRIP1_LEDS) != HAL_OK) ||
+      (ws2812b_init(&strip2, &htim2, TIM_CHANNEL_2, strip2_pixels, strip2_dma, STRIP2_LEDS) != HAL_OK))
+  {
+    Error_Handler();
+  }
+  ws2812b_set_brightness(&strip1, BRINGUP_BRIGHTNESS);
+  ws2812b_set_brightness(&strip2, BRINGUP_BRIGHTNESS);
+  ws2812b_set_current_limit(&strip1, STRIP_CURRENT_LIMIT_MA);
+  ws2812b_set_current_limit(&strip2, STRIP_CURRENT_LIMIT_MA);
+
+  uint32_t step = 0u;
+  uint32_t last_step_tick = HAL_GetTick();
 
   /* USER CODE END 2 */
 
@@ -111,7 +140,22 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    /* Bring-up test: red, green, blue, white, then a single dot walking down
+     * the strip (checks color order and that every LED answers). */
+    if ((HAL_GetTick() - last_step_tick) >= BRINGUP_STEP_MS)
+    {
+      last_step_tick = HAL_GetTick();
+      step++;
+    }
+    if (ws2812b_is_ready(&strip1) && ws2812b_is_ready(&strip2))
+    {
+      bringup_pattern(&strip1, step);
+      bringup_pattern(&strip2, step);
+      (void)ws2812b_show(&strip1);
+      (void)ws2812b_show(&strip2);
+    }
   }
+
   /* USER CODE END 3 */
 }
 
@@ -299,6 +343,29 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
+{
+  ws2812b_on_pulse_finished(htim);
+}
+
+static void bringup_pattern(ws2812b_strip_t *strip, uint32_t step)
+{
+  switch (step % 5u)
+  {
+    case 0u: ws2812b_fill(strip, 255u, 0u, 0u); break;
+    case 1u: ws2812b_fill(strip, 0u, 255u, 0u); break;
+    case 2u: ws2812b_fill(strip, 0u, 0u, 255u); break;
+    case 3u: ws2812b_fill(strip, 255u, 255u, 255u); break;
+    default:
+    {
+      /* About 30 LEDs per second. */
+      uint16_t dot = (uint16_t)((HAL_GetTick() / 33u) % strip->num_leds);
+      ws2812b_clear(strip);
+      ws2812b_set_pixel(strip, dot, 255u, 255u, 255u);
+      break;
+    }
+  }
+}
 
 /* USER CODE END 4 */
 
