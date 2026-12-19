@@ -32,12 +32,11 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-/* Strip setup. Until Alex confirms 2 vs 4 outputs and which net drives which
- * connector, only LED1_DATA (PA0, TIM2_CH1) and LED2_DATA (PA1, TIM2_CH2) are used. */
+// only using LED1_DATA (PA0 ch1) and LED2_DATA (PA1 ch2) till we know 2 vs 4 strips
 #define STRIP1_LEDS            30u
 #define STRIP2_LEDS            30u
 
-/* Bring-up defaults: dim, and capped below the 1.8 A full-white budget per strip. */
+// bringup: keep it dim, cap at the 1.8A full white budget per strip
 #define BRINGUP_BRIGHTNESS     32u
 #define STRIP_CURRENT_LIMIT_MA 1800u
 #define BRINGUP_STEP_MS        1000u
@@ -66,6 +65,12 @@ static uint32_t strip1_dma[WS2812B_DMA_LEN(STRIP1_LEDS)];
 static uint32_t strip2_dma[WS2812B_DMA_LEN(STRIP2_LEDS)];
 static ws2812b_strip_t strip1;
 static ws2812b_strip_t strip2;
+// can rx, just storing the last frame for now
+static FDCAN_RxHeaderTypeDef can_rx_hdr;
+static uint8_t can_rx_data[8];
+static volatile uint32_t can_rx_count = 0;
+static volatile uint32_t can_last_rx_tick = 0;
+
 
 /* USER CODE END PV */
 
@@ -140,8 +145,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Bring-up test: red, green, blue, white, then a single dot walking down
-     * the strip (checks color order and that every LED answers). */
+    // bringup test: r, g, b, white, then one dot walking down the strip
+    // checks color order + that every led works
     if ((HAL_GetTick() - last_step_tick) >= BRINGUP_STEP_MS)
     {
       last_step_tick = HAL_GetTick();
@@ -216,18 +221,18 @@ static void MX_FDCAN1_Init(void)
   hfdcan1.Init.ClockDivider = FDCAN_CLOCK_DIV1;
   hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
   hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
-  hfdcan1.Init.AutoRetransmission = DISABLE;
+  hfdcan1.Init.AutoRetransmission = ENABLE;
   hfdcan1.Init.TransmitPause = DISABLE;
   hfdcan1.Init.ProtocolException = DISABLE;
-  hfdcan1.Init.NominalPrescaler = 16;
-  hfdcan1.Init.NominalSyncJumpWidth = 1;
-  hfdcan1.Init.NominalTimeSeg1 = 1;
-  hfdcan1.Init.NominalTimeSeg2 = 1;
+  hfdcan1.Init.NominalPrescaler = 1;
+  hfdcan1.Init.NominalSyncJumpWidth = 12;
+  hfdcan1.Init.NominalTimeSeg1 = 83;
+  hfdcan1.Init.NominalTimeSeg2 = 12;
   hfdcan1.Init.DataPrescaler = 1;
   hfdcan1.Init.DataSyncJumpWidth = 1;
   hfdcan1.Init.DataTimeSeg1 = 1;
   hfdcan1.Init.DataTimeSeg2 = 1;
-  hfdcan1.Init.StdFiltersNbr = 0;
+  hfdcan1.Init.StdFiltersNbr = 1;
   hfdcan1.Init.ExtFiltersNbr = 0;
   hfdcan1.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
   if (HAL_FDCAN_Init(&hfdcan1) != HAL_OK)
@@ -235,6 +240,34 @@ static void MX_FDCAN1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN FDCAN1_Init 2 */
+  // 500k: 48mhz / (1+83+12) = 500k, sample pt 87.5%, sjw maxed since every board is on hsi
+  // same bitrate as CAN-Sim (VTBOLT/CAN-Sim) + orion bms default
+
+  // take every std id into fifo0 for now. narrow this once we get our id from the cheat sheet
+  FDCAN_FilterTypeDef filt = {0};
+  filt.IdType = FDCAN_STANDARD_ID;
+  filt.FilterIndex = 0;
+  filt.FilterType = FDCAN_FILTER_MASK;
+  filt.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+  filt.FilterID1 = 0x000;
+  filt.FilterID2 = 0x000;   // mask 0 = match anything
+  if (HAL_FDCAN_ConfigFilter(&hfdcan1, &filt) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  // drop non matching + remote frames
+  if (HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_REJECT, FDCAN_REJECT, FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK)
+  {
+    Error_Handler();
+  }
 
   /* USER CODE END FDCAN1_Init 2 */
 
@@ -358,7 +391,7 @@ static void bringup_pattern(ws2812b_strip_t *strip, uint32_t step)
     case 3u: ws2812b_fill(strip, 255u, 255u, 255u); break;
     default:
     {
-      /* About 30 LEDs per second. */
+      // ~30 leds/s
       uint16_t dot = (uint16_t)((HAL_GetTick() / 33u) % strip->num_leds);
       ws2812b_clear(strip);
       ws2812b_set_pixel(strip, dot, 255u, 255u, 255u);
@@ -366,6 +399,20 @@ static void bringup_pattern(ws2812b_strip_t *strip, uint32_t step)
     }
   }
 }
+void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
+{
+  if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == 0u) return;
+
+  // empty the whole fifo, more than one can show up before we get here
+  while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0u)
+  {
+    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &can_rx_hdr, can_rx_data) != HAL_OK) break;
+    can_rx_count++;
+    can_last_rx_tick = HAL_GetTick();
+    // TODO parse once we know which ids/payload we listen for
+  }
+}
+
 
 /* USER CODE END 4 */
 

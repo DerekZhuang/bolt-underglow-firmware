@@ -1,7 +1,4 @@
-/**
- * ws2812b.c
- * WS2812B driver for the BOLT underglow board. See ws2812b.h for how it works.
- */
+// ws2812b driver, see ws2812b.h
 #include "ws2812b.h"
 #include <stddef.h>
 
@@ -28,7 +25,7 @@ static inline uint32_t *encode_byte(uint32_t *p, uint8_t value)
   return p;
 }
 
-/* Current estimate in mA for raw channel sum at scale s (1 to 256, 256 = full). */
+// est ma for the raw channel sum at scale (1-256, 256 = full)
 static uint32_t estimate_ma(uint32_t raw_sum, uint32_t scale)
 {
   return (uint32_t)(((uint64_t)raw_sum * WS2812B_MA_PER_CHANNEL * scale) / (255u * 256u));
@@ -38,9 +35,8 @@ uint16_t ws2812b_encode(const ws2812b_rgb_t *pixels, uint16_t num_leds,
                         uint8_t brightness, uint16_t current_limit_ma,
                         uint32_t *dma_buf)
 {
-  /* scale 1 to 256: channel out = (channel * scale) >> 8.
-   * 256 passes values through unchanged, 1 turns everything off.
-   * Shift instead of divide: the Cortex-M0+ has no hardware divider. */
+  // scale 1-256, out = (c*scale)>>8. 256 = unchanged, 1 = off
+  // shift not divide bc m0+ has no hw divider
   uint32_t scale = (uint32_t)brightness + 1u;
 
   uint32_t raw_sum = 0u;
@@ -63,7 +59,7 @@ uint16_t ws2812b_encode(const ws2812b_rgb_t *pixels, uint16_t num_leds,
   uint32_t *p = dma_buf;
   for (uint16_t i = 0; i < num_leds; i++)
   {
-    /* WS2812B wants green, red, blue, most significant bit first. */
+    // grb order, msb first
     p = encode_byte(p, (uint8_t)((pixels[i].g * scale) >> 8));
     p = encode_byte(p, (uint8_t)((pixels[i].r * scale) >> 8));
     p = encode_byte(p, (uint8_t)((pixels[i].b * scale) >> 8));
@@ -117,9 +113,8 @@ HAL_StatusTypeDef ws2812b_init(ws2812b_strip_t *strip, TIM_HandleTypeDef *htim,
   strip->done_tick = HAL_GetTick() - WS2812B_RESET_MS;
   registered[slot] = strip;
 
-  /* Sending an all-off frame starts the channel, after which the line stays
-   * driven low at 0% duty. Until this runs the pin is not driven, so keep the
-   * pull-down on the data line in the schematic. */
+  // all off frame starts the channel, then line sits low at 0% duty
+  // pin floats until this runs so keep the pulldown on the board
   ws2812b_clear(strip);
   return ws2812b_show(strip);
 }
@@ -171,7 +166,7 @@ HAL_StatusTypeDef ws2812b_show(ws2812b_strip_t *strip)
     return HAL_BUSY;
   }
 
-  /* The DMA buffer is only touched while no transfer is running. */
+  // only touch dma buf when nothing is running
   strip->last_estimate_ma = ws2812b_encode(strip->pixels, strip->num_leds,
                                            strip->brightness, strip->current_limit_ma,
                                            strip->dma_buf);
@@ -188,9 +183,8 @@ HAL_StatusTypeDef ws2812b_show(ws2812b_strip_t *strip)
 
 void ws2812b_on_pulse_finished(TIM_HandleTypeDef *htim)
 {
-  /* In DMA normal mode the HAL sets the channel back to READY but leaves the
-   * output and counter running, so CCR stays at the last value written (0)
-   * and the line is held low until the next frame. */
+  // in normal mode hal sets the channel back to READY but leaves the timer running,
+  // ccr stays at the last value (0) so line stays low till next frame
   for (uint32_t i = 0; i < WS2812B_MAX_STRIPS; i++)
   {
     ws2812b_strip_t *s = registered[i];
